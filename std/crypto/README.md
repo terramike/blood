@@ -16,6 +16,9 @@ unaudited too.
 
 - **`md5` and `sha1`** have broken collision resistance and exist only for older formats and
   protocols that require them. Use `sha256` or `hmac_sha256` instead.
+- **`ripemd160`** has a 160-bit digest, which bounds collision resistance near 2^80 work. It
+  exists for formats that require it (Bitcoin and XRPL account IDs are
+  RIPEMD-160(SHA-256(public key))); prefer `sha256` for new designs.
 - **`pbkdf2_hmac_sha1`** (`pbkdf2_hmac_sha1_into`) is legacy/migration-only for older formats and
   existing hashes. Prefer `argon2id` for new passwords, or `pbkdf2_hmac_sha256` when PBKDF2 is
   required.
