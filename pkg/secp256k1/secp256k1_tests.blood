@@ -981,3 +981,93 @@ test "derived traits (Eq, Hash, Ord, Show), NormalizedSignature.clone, and all R
         assert norm_orig.signature.equals(norm_copy.signature, ctx)
     }
 }
+
+// Signing vectors: the same RFC 6979 known-answer vectors used above. `libsecp256k1`'s
+// default nonce function is RFC 6979, so `Context.sign` must reproduce these signatures
+// byte-for-byte, and each result must pass this package's strict low-S `Context.verify`.
+priv const SK1_HEX: str = "0000000000000000000000000000000000000000000000000000000000000001"
+priv const SK2_HEX: str = "0000000000000000000000000000000000000000000000000000000000000002"
+priv const SK_N_MINUS_1_HEX: str = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140"
+priv const SK_N_HEX: str = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+priv const SK_ZERO_HEX: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+test "signing context opens, randomizes, and closes" {
+    provide { Native } {
+        let ctx = Context.open_signing()?
+        defer ctx.close()
+        assert ctx.randomize([7u8; 32])
+    }
+}
+
+test "secret key validation and public key derivation" {
+    provide { Native } {
+        let ctx = Context.open_signing()?
+        defer ctx.close()
+
+        let sk1 = SecretKey.from_bytes(hex_vec(SK1_HEX).view_of())?
+        assert sk1.validate(ctx)
+        let pk1 = ctx.derive_public_key(sk1)?
+        assert bytes_eq_33(pk1.to_compressed(ctx), hex_vec(VEC1_PK_COMP))
+        assert bytes_eq_65(pk1.to_uncompressed(ctx), hex_vec(VEC1_PK_UNCOMP))
+
+        let sk2 = SecretKey.from_bytes(hex_vec(SK2_HEX).view_of())?
+        assert sk2.validate(ctx)
+        let pk2 = ctx.derive_public_key(sk2)?
+        assert bytes_eq_33(pk2.to_compressed(ctx), hex_vec(VEC2_PK_COMP))
+
+        let sk3 = SecretKey.from_bytes(hex_vec(SK_N_MINUS_1_HEX).view_of())?
+        assert sk3.validate(ctx)
+        let pk3 = ctx.derive_public_key(sk3)?
+        assert bytes_eq_33(pk3.to_compressed(ctx), hex_vec(VEC3_PK_COMP))
+
+        // Zero and the curve order itself are not valid secret keys.
+        let zero = SecretKey.from_bytes(hex_vec(SK_ZERO_HEX).view_of())?
+        assert !zero.validate(ctx)
+        assert (try { let _ = ctx.derive_public_key(zero)?; Error.RecoveryFailed } catch { e => e }) == Error.InvalidSecretKey
+        let order = SecretKey.from_bytes(hex_vec(SK_N_HEX).view_of())?
+        assert !order.validate(ctx)
+        assert (try { let _ = ctx.derive_public_key(order)?; Error.RecoveryFailed } catch { e => e }) == Error.InvalidSecretKey
+
+        // Length is checked at construction.
+        assert (try { let _ = SecretKey.from_bytes(hex_vec("abcd").view_of())?; Error.RecoveryFailed } catch { e => e }) == Error.InvalidLength
+    }
+}
+
+test "signing reproduces the RFC 6979 known-answer vectors" {
+    provide { Native } {
+        let ctx = Context.open_signing()?
+        defer ctx.close()
+
+        let sk1 = SecretKey.from_bytes(hex_vec(SK1_HEX).view_of())?
+        let msg1 = hex_msg(VEC1_MSG)?
+        let sig1 = ctx.sign(msg1, sk1)?
+        assert bytes_eq_64(sig1.to_compact(ctx), hex_vec(VEC1_SIG_COMPACT))
+        assert std.enc.hex_str(sig1.to_der(ctx)) == VEC1_SIG_DER
+        let pk1 = ctx.derive_public_key(sk1)?
+        assert ctx.verify(msg1, sig1, pk1) is std.crypto.SignatureCheck.Valid
+
+        // The default nonce function is deterministic: signing again gives the same bytes.
+        let sig1_again = ctx.sign(msg1, sk1)?
+        assert sig1.equals(sig1_again, ctx)
+
+        let sk2 = SecretKey.from_bytes(hex_vec(SK2_HEX).view_of())?
+        let msg2 = hex_msg(VEC2_MSG)?
+        let sig2 = ctx.sign(msg2, sk2)?
+        assert bytes_eq_64(sig2.to_compact(ctx), hex_vec(VEC2_SIG_COMPACT))
+        assert std.enc.hex_str(sig2.to_der(ctx)) == VEC2_SIG_DER
+        let pk2 = ctx.derive_public_key(sk2)?
+        assert ctx.verify(msg2, sig2, pk2) is std.crypto.SignatureCheck.Valid
+
+        let sk3 = SecretKey.from_bytes(hex_vec(SK_N_MINUS_1_HEX).view_of())?
+        let msg3 = hex_msg(VEC3_MSG)?
+        let sig3 = ctx.sign(msg3, sk3)?
+        assert bytes_eq_64(sig3.to_compact(ctx), hex_vec(VEC3_SIG_COMPACT))
+        assert std.enc.hex_str(sig3.to_der(ctx)) == VEC3_SIG_DER
+        let pk3 = ctx.derive_public_key(sk3)?
+        assert ctx.verify(msg3, sig3, pk3) is std.crypto.SignatureCheck.Valid
+
+        // An invalid secret key fails as a value, never as a signature.
+        let zero = SecretKey.from_bytes(hex_vec(SK_ZERO_HEX).view_of())?
+        assert (try { let _ = ctx.sign(msg1, zero)?; Error.RecoveryFailed } catch { e => e }) == Error.InvalidSecretKey
+    }
+}

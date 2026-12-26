@@ -10,6 +10,9 @@
 ///   normalization, and strict low-S verification.
 /// - ECDSA recoverable signature decoding/serialization, conversion to standard signatures, and
 ///   public key recovery (`recid` in `0..=3`).
+/// - Secret key validation, public key derivation from a secret key, and ECDSA signing with
+///   `libsecp256k1`'s default RFC 6979 deterministic nonce function. Signing entry points
+///   require a context opened with [[Context.open_signing]].
 ///
 /// Representation:
 /// - [[PublicKey]], [[Signature]], and [[RecoverableSignature]] retain `libsecp256k1`'s validated
@@ -30,6 +33,9 @@ namespace secp256k1;
 
 /// Length in bytes of a pre-hashed 32-byte ECDSA message digest.
 pub const MESSAGE_LEN: u64 = 32
+
+/// Length in bytes of a secp256k1 secret key.
+pub const SECRET_KEY_LEN: u64 = 32
 
 /// Length in bytes of a SEC1 compressed secp256k1 public key (`0x02`/`0x03 || X`).
 pub const PUBLIC_KEY_COMPRESSED_LEN: u64 = 33
@@ -58,6 +64,10 @@ pub enum Error {
     InvalidRecoveryId,
     /// Public key recovery failed for the supplied `(message, recoverable_signature)` pair.
     RecoveryFailed,
+    /// Secret key bytes were zero or at or above the curve order `n`.
+    InvalidSecretKey,
+    /// `secp256k1_ecdsa_sign` refused its inputs.
+    SigningFailed,
 }
 
 /// 32-byte pre-hashed message digest for ECDSA verification and public key recovery.
@@ -87,6 +97,38 @@ pub fn Message.from_array(bytes: [u8; 32]) -> Message {
 /// Return the 32 digest bytes of `msg`.
 pub fn Message.to_bytes(msg: Message) -> [u8; 32] {
     msg.bytes
+}
+
+/// 32-byte secp256k1 secret key.
+///
+/// Construction checks only the length. Curve validity (nonzero and below the curve order
+/// `n`) is established inside `libsecp256k1` by [[SecretKey.validate]] and is re-checked by
+/// every entry point that consumes the key ([[Context.derive_public_key]], [[Context.sign]]),
+/// which fail `Error.InvalidSecretKey` for an invalid key. The bytes are deliberately not
+/// handed back out through this API, and the wrapper does not wipe caller-side copies.
+@derive(Copy)
+pub struct SecretKey {
+    priv bytes: [u8; 32],
+}
+
+/// Construct a `SecretKey` from a 32-byte slice, failing `Error.InvalidLength` if
+/// `bytes.len != 32`.
+pub fn SecretKey.from_bytes(bytes: [u8]) -> SecretKey fails { Error } {
+    if bytes.len != SECRET_KEY_LEN { fail Error.InvalidLength }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    SecretKey { bytes: out }
+}
+
+/// Construct a `SecretKey` from a fixed 32-byte array.
+pub fn SecretKey.from_array(bytes: [u8; 32]) -> SecretKey {
+    SecretKey { bytes }
+}
+
+/// Return `true` if `secret` is a valid secp256k1 secret key (nonzero and below the curve
+/// order `n`), as established by `secp256k1_ec_seckey_verify`.
+pub fn SecretKey.validate(secret: SecretKey, ctx: Context) -> bool needs { Native } {
+    Native.ec_seckey_verify(ctx, secret.bytes[0..32]) == 1i32
 }
 
 /// ECDSA public key recovery identifier (`0..=3`), encoding `R.y` parity (bit 0) and
@@ -201,6 +243,33 @@ pub fn Context.close(move ctx: Context) needs { Native } {
     Native.context_destroy(ctx)
     let Context { raw } = ctx
     let _ = raw
+}
+
+/// Open a new `libsecp256k1` signing-and-verification context
+/// (`SECP256K1_CONTEXT_SIGN | SECP256K1_CONTEXT_VERIFY`).
+///
+/// [[Context.sign]] and [[Context.derive_public_key]] require a context created with the
+/// sign bit. Passing a verification-only context from [[Context.open]] to those entry points
+/// trips `libsecp256k1`'s aborting illegal-argument callback, matching the C API. A signing
+/// context also serves every verification, parsing, and recovery entry point.
+///
+/// Release the returned linear `Context` once with [[Context.close]].
+pub fn Context.open_signing() -> Context needs { Native } fails { Error } {
+    match Native.context_create(CONTEXT_FLAG_SIGN_VERIFY) {
+        .Some(ctx) => ctx,
+        .None => fail Error.ContextInitFailed,
+    }
+}
+
+/// Reseed the context's internal randomization state with 32 bytes of `seed`
+/// (`secp256k1_context_randomize`), hardening the context against later side-channel
+/// leakage of secret-key operations. Returns `true` on success.
+///
+/// Call this once, immediately after opening a signing context and before sharing it:
+/// `context_randomize` mutates the context, so it must run while the context is
+/// exclusively held, not concurrently with other calls.
+pub fn Context.randomize(ctx: Context, seed: [u8; 32]) -> bool needs { Native } {
+    Native.context_randomize(ctx, seed[0..32]) == 1i32
 }
 
 /// Parse an opaque `secp256k1_pubkey` (64 bytes) from a non-empty SEC1 byte slice.
@@ -438,4 +507,51 @@ pub fn Context.recover(
         fail Error.RecoveryFailed
     }
     PublicKey { raw }
+}
+
+/// Derive the [[PublicKey]] of `secret` via `secp256k1_ec_pubkey_create`.
+///
+/// Fails `Error.InvalidSecretKey` if `secret` is zero or at or above the curve order `n`.
+/// `ctx` must come from [[Context.open_signing]]; see its documentation for the
+/// illegal-argument caveat.
+pub fn Context.derive_public_key(
+    ctx: Context,
+    secret: SecretKey,
+) -> PublicKey needs { Native } fails { Error } {
+    if Native.ec_seckey_verify(ctx, secret.bytes[0..32]) != 1i32 {
+        fail Error.InvalidSecretKey
+    }
+    let raw: [u8; 64] = [0u8; 64]
+    if Native.ec_pubkey_create(ctx, mut raw[0..64], secret.bytes[0..32]) != 1i32 {
+        fail Error.InvalidSecretKey
+    }
+    PublicKey { raw }
+}
+
+/// Sign a 32-byte pre-hashed [[Message]] with `secret` via `secp256k1_ecdsa_sign`.
+///
+/// The nonce function pointer is null, which selects `libsecp256k1`'s default RFC 6979
+/// deterministic nonce function, so the same `(message, secret)` pair always produces the
+/// same signature. The result is normalized to lower-S before it returns, so it always
+/// passes this package's strict [[Context.verify]]; use [[Signature.to_compact]] or
+/// [[Signature.to_der]] for the wire form.
+///
+/// Fails `Error.InvalidSecretKey` if `secret` is zero or at or above the curve order `n`,
+/// and `Error.SigningFailed` if the native sign call refuses its inputs. `ctx` must come
+/// from [[Context.open_signing]]; see its documentation for the illegal-argument caveat.
+/// Callers must hash application messages before signing, exactly as for [[Context.verify]].
+pub fn Context.sign(
+    ctx: Context,
+    message: Message,
+    secret: SecretKey,
+) -> Signature needs { Native } fails { Error } {
+    if Native.ec_seckey_verify(ctx, secret.bytes[0..32]) != 1i32 {
+        fail Error.InvalidSecretKey
+    }
+    let raw: [u8; 64] = [0u8; 64]
+    let rc = Native.ecdsa_sign(ctx, mut raw[0..64], message.bytes[0..32], secret.bytes[0..32], Option<[u8]>.None, Option<[u8]>.None)
+    if rc != 1i32 {
+        fail Error.SigningFailed
+    }
+    Signature { raw }.normalized(ctx).signature
 }
